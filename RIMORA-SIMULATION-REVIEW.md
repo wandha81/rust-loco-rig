@@ -305,3 +305,40 @@ of this repository; the Loco × Rig simulation kernel (`src/`) is the **backend 
 - **Unchanged from the roadmap:** the P0 blockers found in the PR-1 architecture review
   (port purity, decision-endpoint authz, poisoned-lock `expect`s) are still open on the backend
   side; the frontend vendoring does not address them.
+
+### Fixes applied after the PR-1 architecture review (all three P0s closed)
+
+- **P0-1 port purity** — `ChatModel` no longer imports `rig`: the port carries the domain-owned
+  `Turn`/`TurnRole` value objects (`src/services/model.rs`); Rig types are translated inside
+  adapters at the edge. `scripts/check_boundaries.sh` enforces this mechanically (6 core
+  modules must stay framework-free; currently green).
+- **P0-2 decision authz + legality + idempotency** — the decision endpoint parses the
+  `X-Role` header into a typed `policy::Role` (`parse_role`) and checks `Action::ApproveGate`
+  via the `Authorizer` (`403` + stable refusal code, e.g. `role_not_permitted`; Designer/Coder
+  are denied by the default policy). `workflow::apply_gate_decision` is now the **guarded**
+  entry point: terminal runs are sealed (`run_closed`), gates are decidable only in their
+  allowed phases (`out_of_phase` — makes out-of-order decisions impossible and seals a gate
+  after a phase-moving approval while still permitting the chart's REVISE loop), and identical
+  re-posts are `AlreadyApplied` no-ops with no second ledger record. The request body's `role`
+  field was removed — identity claims come from headers only. Six new guard tests in
+  `workflow.rs`, two in `policy.rs`.
+- **P0-3 poisoning panics** — all six lock `expect`s in `ledger.rs`/`tenancy.rs` now recover
+  via `PoisonError::into_inner` instead of panicking on request paths.
+- **Still open (P1s from the review):** decision orchestration in the handler (use-case
+  extraction), `AiError` String taxonomy on the port, timeout/budget envelope (dormant until a
+  live adapter is wired), tracing instrumentation.
+
+## 9. Second backend API (deployment modes)
+
+Positioning (per the owner's intent): the Rust Loco × Rig kernel is a **second backend API**
+that the same frontend can be pointed at, for customers who want a high-grade, small-memory
+Rust deployment:
+
+- **Mode A — rimora full stack (default):** rimora's own Next.js backend (LangGraph,
+  Drizzle/libSQL) serves UI and data.
+- **Mode B — lightweight Rust backend:** `LOCO_BACKEND_URL` points the frontend proxy at this
+  kernel: a single small Rust binary, no ORM, no external database process. All state is
+  in-process until P0-5 (SQLite) lands, so restart durability is a known, documented Mode B
+  limitation today.
+- Both modes serve the same `/api/runs` contract; the frontend depends only on the relative
+  `/backend/api/*` prefix, so switching is configuration, not code.

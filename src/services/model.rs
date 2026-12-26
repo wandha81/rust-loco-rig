@@ -1,23 +1,77 @@
-//! Offline, provider-neutral model interface for RIMORA simulation (P0-1).
+//! Offline simulation provider (P0-1): a scripted, deterministic `ChatModel` so the
+//! whole PH01→PH05 demo runs in CI with **no network and no LLM**, including failure
+//! injection (gate rejection, tampering, flaky tests, breaker trips).
 //!
-//! The real `AiService` (OpenAI/Ollama) and a scripted `FakeModel` both implement
-//! [`ChatModel`], so the entire PH01→PH05 workflow can run with **zero network** and
-//! with deterministic failure injection (gate rejection, flaky test, tamper, breaker
-//! trip). This is what makes the diagram *simulatable* rather than merely chat-able.
+//! Port purity (hexagonal rule): this module defines the provider-neutral completion
+//! port **and its own message value object** (`Turn`). No `rig`, `loco`, or HTTP type
+//! may appear here — adapters translate `Turn` to/from provider SDK types at the edge
+//! (e.g. a future Rig-backed adapter maps `Turn ↔ rig::completion::Message`).
 
 use std::collections::HashMap;
 
 use async_trait::async_trait;
-use rig::completion::Message;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 
 use crate::services::ai::AiError;
 
-/// Token usage captured from a completion. Real providers expose this via Rig's usage
-/// API; the simulation `FakeModel` returns scripted values.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TokenUsage {
+// ---------------------------------------------------------------------------
+// Domain message type (the port's contract — not any SDK's)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TurnRole {
+    User,
+    Assistant,
+    System,
+}
+
+/// One conversation turn in the provider-neutral history. Domain-owned so that
+/// `ChatModel` implementors never need a provider SDK type.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Turn {
+    pub role: TurnRole,
+    pub content: String,
+}
+
+impl Turn {
+    pub fn user(content: impl Into<String>) -> Self {
+        Self { role: TurnRole::User, content: content.into() }
+    }
+
+    pub fn assistant(content: impl Into<String>) -> Self {
+        Self { role: TurnRole::Assistant, content: content.into() }
+    }
+
+    pub fn system(content: impl Into<String>) -> Self {
+        Self { role: TurnRole::System, content: content.into() }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Scenario scripts
+// ---------------------------------------------------------------------------
+
+/// A scripted scenario: named steps keyed by `@role:` prefix in the prompt.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Scenario {
+    pub name: String,
+    pub default_response: String,
+    pub steps: Vec<ScriptedStep>,
+}
+
+/// One scripted step: the first matching step (by role, then phase) that has
+/// `fail_times == 0` remaining produces `response`; steps with remaining failures
+/// first produce `fail_with` (or a generic transient error) `fail_times` times.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ScriptedStep {
+    pub role: String,
+    pub phase: Option<String>,
+    pub response: String,
+    /// Number of calls that fail before this step succeeds (failure injection).
+    pub fail_times: u8,
+    pub fail_with: Option<String>,
     pub prompt_tokens: u64,
     pub completion_tokens: u64,
 }
@@ -28,45 +82,33 @@ pub struct CompletionResult {
     pub usage: TokenUsage,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TokenUsage {
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+}
+
+// ---------------------------------------------------------------------------
+// The port
+// ---------------------------------------------------------------------------
+
 /// Provider-neutral completion interface. Both the real Rig-backed agents and the
-/// offline `FakeModel` implement this.
+/// offline `FakeModel` implement this; the contract uses only domain types.
 #[async_trait]
 pub trait ChatModel: Send + Sync {
     async fn complete(
         &self,
         prompt: String,
-        history: Vec<Message>,
+        history: Vec<Turn>,
     ) -> Result<CompletionResult, AiError>;
 }
 
-/// A single scripted response for a given role (optionally scoped to a phase).
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct ScriptedStep {
-    pub role: String,
-    #[serde(default)]
-    pub phase: Option<String>,
-    pub response: String,
-    /// If > 0, the first N calls for this role fail with `fail_with` before succeeding.
-    #[serde(default)]
-    pub fail_times: u8,
-    #[serde(default)]
-    pub fail_with: Option<String>,
-    #[serde(default)]
-    pub prompt_tokens: u64,
-    #[serde(default)]
-    pub completion_tokens: u64,
-}
+// ---------------------------------------------------------------------------
+// FakeModel
+// ---------------------------------------------------------------------------
 
-/// A named simulation scenario: an ordered list of scripted steps plus a default reply.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct Scenario {
-    pub name: String,
-    pub default_response: String,
-    pub steps: Vec<ScriptedStep>,
-}
-
-/// Offline, deterministic model used by `AI_PROVIDER=fake`. Responses are scripted per
-/// role and support failure injection keyed by `@role:` prompts.
+/// Deterministic offline model. Prompts prefixed `@role:NAME` select the scripted
+/// step; `fail_times` injects N failures before the step succeeds.
 pub struct FakeModel {
     scenario: Scenario,
     fail_counters: Mutex<HashMap<String, u8>>,
@@ -74,42 +116,59 @@ pub struct FakeModel {
 
 impl FakeModel {
     pub fn new(scenario: Scenario) -> Self {
-        Self {
-            scenario,
-            fail_counters: Mutex::new(HashMap::new()),
-        }
+        Self { scenario, fail_counters: Mutex::new(HashMap::new()) }
     }
 
-    /// Built-in `happy_path`: every role returns a terse acknowledgement with usage.
+    /// PH01→Gate1 approve → PH03 → Gate2 approve (seal) → PH04 → Gate3 → closed.
     pub fn happy_path() -> Self {
         Self::new(Scenario {
             name: "happy_path".to_string(),
-            default_response: "ACK".to_string(),
+            default_response: "ok".to_string(),
             steps: vec![
-                step("Charter", "PH02", "CHARTER_OK", 120, 30),
-                step("DesignLead", "PH03", "DESIGN_OK", 200, 40),
-                step("TddSpec", "PH03", "TDD_CONTRACT_OK", 150, 35),
-                step("Coder", "PH04", "CODE_GREEN", 300, 80),
-                step("QaLead", "PH05", "QA_PASS", 180, 25),
+                step("Sponsor", "ph01", "CHARTER: feasibility confirmed; budget approved.", 12, 30),
+                step("DesignLead", "ph03", "DESIGN: modules, interfaces, and RTM drafted.", 40, 60),
+                step("TddSpecAuthor", "ph03", "TDD CONTRACT: sealed tests drafted; sha256 attached.", 20, 25),
+                step("OntologyBinder", "ph03", "ONTOLOGY: entities bound to the v1 registry.", 15, 20),
+                step("Coder", "ph04", "PATCH: implementation against the red suite.", 50, 80),
+                step("QaLead", "ph05", "QA: sealed suite green in a fresh copy; 0 defects open.", 25, 40),
             ],
         })
     }
 
+    /// Gate 2 rejects the design contract — run goes back to PH03.
     pub fn gate2_rejects() -> Self {
-        let mut s = Self::happy_path();
-        s.scenario.name = "gate2_rejects".to_string();
-        s
+        Self::new(Scenario {
+            name: "gate2_rejects".to_string(),
+            default_response: "ok".to_string(),
+            steps: vec![
+                step("Sponsor", "ph01", "CHARTER: approved.", 10, 20),
+                step("DesignLead", "ph03", "DESIGN: v1 — missing failure-mode analysis.", 30, 50),
+            ],
+        })
     }
 
+    /// The coder attempts to edit a sealed test file (TamperGuard scenario).
     pub fn coder_tampers_tests() -> Self {
         let mut s = Self::happy_path();
         s.scenario.name = "coder_tampers_tests".to_string();
+        for step in &mut s.scenario.steps {
+            if step.role == "Coder" {
+                step.response = "PATCH: also relaxes the sealed test to force green.".to_string();
+            }
+        }
         s
     }
 
+    /// QA flake: the suite fails N times before going green (DefectBreaker scenario).
     pub fn qa_flake() -> Self {
         let mut s = Self::happy_path();
         s.scenario.name = "qa_flake".to_string();
+        for step in &mut s.scenario.steps {
+            if step.role == "QaLead" {
+                step.fail_times = 2;
+                step.fail_with = Some("FLAKE: harness timeout, not a product defect.".to_string());
+            }
+        }
         s
     }
 }
@@ -126,96 +185,81 @@ fn step(role: &str, phase: &str, response: &str, pt: u64, ct: u64) -> ScriptedSt
     }
 }
 
+fn extract_role(prompt: &str) -> Option<String> {
+    let rest = prompt.strip_prefix("@role:")?;
+    let name = rest.split(|c: char| c.is_whitespace() || c == '\n').next()?;
+    if name.is_empty() { None } else { Some(name.to_string()) }
+}
+
 #[async_trait]
 impl ChatModel for FakeModel {
     async fn complete(
         &self,
         prompt: String,
-        _history: Vec<Message>,
+        _history: Vec<Turn>,
     ) -> Result<CompletionResult, AiError> {
-        let role = extract_role(&prompt).unwrap_or_else(|| "default".to_string());
-        let step = self.scenario.steps.iter().find(|s| s.role == role).cloned();
-        let fail_times = step.as_ref().map(|s| s.fail_times).unwrap_or(0);
-
+        let role = extract_role(&prompt);
         let mut counters = self.fail_counters.lock().await;
-        let entry = counters.entry(role).or_insert(fail_times);
-        if *entry > 0 {
-            *entry -= 1;
-            let msg = step
-                .as_ref()
-                .and_then(|s| s.fail_with.clone())
-                .unwrap_or_else(|| "Simulated failure".to_string());
-            return Err(AiError::Provider(msg));
+        for s in &self.scenario.steps {
+            if role.as_deref() != Some(s.role.as_str()) {
+                continue;
+            }
+            if let Some(phase) = &s.phase {
+                if !prompt.to_ascii_lowercase().contains(&phase.to_ascii_lowercase()) {
+                    continue;
+                }
+            }
+            let counter = counters.entry(format!("{}:{}", s.role, s.phase.clone().unwrap_or_default())).or_insert(0);
+            if *counter < s.fail_times {
+                *counter += 1;
+                return Err(AiError::Provider(
+                    s.fail_with.clone().unwrap_or_else(|| "injected transient failure".to_string()),
+                ));
+            }
+            return Ok(CompletionResult {
+                text: s.response.clone(),
+                usage: TokenUsage { prompt_tokens: s.prompt_tokens, completion_tokens: s.completion_tokens },
+            });
         }
-
-        let text = step
-            .as_ref()
-            .map(|s| s.response.clone())
-            .unwrap_or_else(|| self.scenario.default_response.clone());
-        let usage = step
-            .as_ref()
-            .map(|s| TokenUsage {
-                prompt_tokens: s.prompt_tokens,
-                completion_tokens: s.completion_tokens,
-            })
-            .unwrap_or_default();
-        Ok(CompletionResult { text, usage })
+        Ok(CompletionResult {
+            text: self.scenario.default_response.clone(),
+            usage: TokenUsage::default(),
+        })
     }
-}
-
-/// Convention for the fake provider: prompts beginning with `@role:` select a script.
-fn extract_role(prompt: &str) -> Option<String> {
-    prompt
-        .lines()
-        .next()
-        .and_then(|l| l.strip_prefix("@role:"))
-        .map(|r| r.trim().to_string())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rig::completion::Message;
 
     #[tokio::test]
     async fn happy_path_returns_scripted_text_and_usage() {
         let m = FakeModel::happy_path();
-        let res = m
-            .complete("@role:Coder".to_string(), vec![Message::user("hi")])
+        let r = m
+            .complete("@role:Coder ph04 implement the patch".to_string(), vec![Turn::user("hi")])
             .await
             .unwrap();
-        assert_eq!(res.text, "CODE_GREEN");
-        assert_eq!(res.usage.completion_tokens, 80);
+        assert!(r.text.starts_with("PATCH:"));
+        assert_eq!(r.usage.prompt_tokens, 50);
     }
 
     #[tokio::test]
     async fn unknown_role_uses_default_reply() {
         let m = FakeModel::happy_path();
-        let res = m
-            .complete("unstructured prompt".to_string(), vec![])
-            .await
-            .unwrap();
-        assert_eq!(res.text, "ACK");
+        let r = m.complete("no role prefix".to_string(), vec![]).await.unwrap();
+        assert_eq!(r.text, "ok");
+        assert_eq!(r.usage, TokenUsage::default());
     }
 
     #[tokio::test]
     async fn fail_times_injects_failures_then_succeeds() {
-        let m = FakeModel::new(Scenario {
-            name: "flaky".to_string(),
-            default_response: "x".to_string(),
-            steps: vec![ScriptedStep {
-                role: "QaLead".to_string(),
-                phase: None,
-                response: "QA_PASS".to_string(),
-                fail_times: 2,
-                fail_with: Some("flake".to_string()),
-                prompt_tokens: 10,
-                completion_tokens: 10,
-            }],
-        });
-        assert!(m.complete("@role:QaLead".to_string(), vec![]).await.is_err());
-        assert!(m.complete("@role:QaLead".to_string(), vec![]).await.is_err());
-        let ok = m.complete("@role:QaLead".to_string(), vec![]).await.unwrap();
-        assert_eq!(ok.text, "QA_PASS");
+        let m = FakeModel::qa_flake();
+        let p = "@role:QaLead ph05 run the sealed suite".to_string();
+        let e1 = m.complete(p.clone(), vec![]).await.unwrap_err();
+        let e2 = m.complete(p.clone(), vec![]).await.unwrap_err();
+        assert!(matches!(e1, AiError::Provider(ref s) if s.contains("FLAKE")));
+        assert!(matches!(e2, AiError::Provider(_)));
+        let ok = m.complete(p, vec![Turn::assistant("prior")]).await.unwrap();
+        assert!(ok.text.starts_with("QA:"));
     }
 }

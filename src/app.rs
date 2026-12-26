@@ -16,6 +16,7 @@ use crate::{
         ai::AiService,
         conversations::ConversationStore,
         ledger::Ledger,
+        policy::Authorizer,
         tenancy::TenantRunIndex,
         workflow::RunStore,
     },
@@ -55,6 +56,7 @@ impl Hooks for App {
         ctx.shared_store.insert(RunStore::new());
         ctx.shared_store.insert(TenantRunIndex::new());
         ctx.shared_store.insert(Ledger::new());
+        ctx.shared_store.insert(Authorizer::default_policy());
         Ok(ctx)
     }
 

@@ -104,7 +104,7 @@ pub struct Gate3State {
 // The run
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct WorkflowRun {
     pub id: String,
     pub created_at: DateTime<Utc>,
@@ -299,16 +299,102 @@ impl RunStore {
     }
 }
 
-/// Apply a gate decision to a run via the matching pure router (P0-3 sim of
-/// LangGraph `interrupt()` → `ApprovalLedger` → resume). Shell/Emergency/Change gates
-/// are part of later slices and are no-ops here.
-pub fn apply_gate_decision(run: &mut WorkflowRun, gate: GateId, decision: GateDecision) {
+/// Outcome of a guarded gate decision.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DecisionOutcome {
+    /// The transition was applied; the caller must record it in the ledger.
+    Applied,
+    /// Identical decision re-posted while the run is still decidable in this phase:
+    /// no state change, no second ledger record (idempotent replay).
+    AlreadyApplied,
+}
+
+/// Why a gate decision was refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DecisionError {
+    /// The run is terminal (`ClosedDone`/`ClosedCancelled`); its history is sealed.
+    RunClosed,
+    /// The gate is not decidable in the run's current phase (e.g. Gate 3 while the
+    /// run is still in PH01) — including re-decisions after a phase-moving approval.
+    OutOfPhase,
+}
+
+impl DecisionError {
+    /// Stable machine-readable code for HTTP error bodies.
+    pub fn code(&self) -> &'static str {
+        match self {
+            DecisionError::RunClosed => "run_closed",
+            DecisionError::OutOfPhase => "out_of_phase",
+        }
+    }
+}
+
+/// Phases in which each delivery gate may be decided (the chart's `Gate*_Norm`
+/// validate-before-route, as data). `None` = not phase-gated yet (Shell/Emergency/
+/// Change belong to later slices). Note Gate 3 admits PH04 until the PH04 runner
+/// (P0-4) automates the PH04→PH05 hand-off; then it narrows to PH05.
+const GATE1_PHASES: &[Phase] = &[Phase::Ph01, Phase::Ph02];
+const GATE2_PHASES: &[Phase] = &[Phase::Ph03];
+const GATE3_PHASES: &[Phase] = &[Phase::Ph04, Phase::Ph05];
+
+pub fn gate_allowed_phases(gate: GateId) -> Option<&'static [Phase]> {
+    match gate {
+        GateId::Gate1 => Some(GATE1_PHASES),
+        GateId::Gate2 => Some(GATE2_PHASES),
+        GateId::Gate3 => Some(GATE3_PHASES),
+        _ => None,
+    }
+}
+
+impl WorkflowRun {
+    /// The recorded decision for a delivery gate (None for non-delivery gates).
+    pub fn gate_decision(&self, gate: GateId) -> Option<GateDecision> {
+        match gate {
+            GateId::Gate1 => self.gate1,
+            GateId::Gate2 => self.gate2,
+            GateId::Gate3 => self.gate3,
+            _ => None,
+        }
+    }
+}
+
+/// Apply a gate decision to a run via the matching pure router — **guarded** (P0-3
+/// sim of LangGraph `interrupt()` → `ApprovalLedger` → resume). This is the only
+/// sanctioned entry point for decisions; routers `next_after_gate1/2/3` stay pure and
+/// unconditional, while the legality rules live here:
+///
+/// 1. terminal runs are sealed history (no further decisions);
+/// 2. the gate must be decidable in the run's current phase — this alone makes
+///    out-of-order decisions impossible and seals a gate after a phase-moving
+///    approval, while still allowing the chart's REVISE loop (REVISE sends the run
+///    back into the gate's allowed phase, so the gate can be re-decided);
+/// 3. an identical re-post while still decidable is an idempotent no-op, never a
+///    second transition or a duplicate ledger record.
+pub fn apply_gate_decision(
+    run: &mut WorkflowRun,
+    gate: GateId,
+    decision: GateDecision,
+) -> Result<DecisionOutcome, DecisionError> {
+    if matches!(run.status, RunStatus::ClosedDone | RunStatus::ClosedCancelled) {
+        return Err(DecisionError::RunClosed);
+    }
+    if let Some(allowed) = gate_allowed_phases(gate) {
+        if !allowed.contains(&run.phase) {
+            return Err(DecisionError::OutOfPhase);
+        }
+    }
+    if run.gate_decision(gate) == Some(decision) {
+        return Ok(DecisionOutcome::AlreadyApplied);
+    }
     match gate {
         GateId::Gate1 => next_after_gate1(run, decision),
         GateId::Gate2 => next_after_gate2(run, decision),
         GateId::Gate3 => next_after_gate3(run, decision),
         _ => {}
     }
+    Ok(DecisionOutcome::Applied)
 }
 
 #[cfg(test)]
@@ -387,5 +473,69 @@ mod tests {
             .await;
         let updated = store.get(&id).await.unwrap();
         assert_eq!(updated.phase, Phase::Ph03);
+    }
+
+    // -- guarded apply_gate_decision (P0-2: Gate*_Norm validate-before-route) ----
+
+    #[test]
+    fn out_of_order_decisions_are_rejected() {
+        let mut run = WorkflowRun::new(DeliveryIntent::New);
+        assert_eq!(run.phase, Phase::Ph01);
+        assert_eq!(apply_gate_decision(&mut run, GateId::Gate3, GateDecision::Approve), Err(DecisionError::OutOfPhase));
+        assert_eq!(apply_gate_decision(&mut run, GateId::Gate2, GateDecision::Approve), Err(DecisionError::OutOfPhase));
+        // nothing mutated
+        assert_eq!(run.phase, Phase::Ph01);
+        assert_eq!(run.gate3, None);
+    }
+
+    #[test]
+    fn approval_seals_its_gate_against_reposting() {
+        let mut run = WorkflowRun::new(DeliveryIntent::New);
+        assert_eq!(apply_gate_decision(&mut run, GateId::Gate1, GateDecision::Approve), Ok(DecisionOutcome::Applied));
+        assert_eq!(run.phase, Phase::Ph03);
+        // gate1 moved the run out of PH01/PH02 → re-approval is out of phase
+        assert_eq!(apply_gate_decision(&mut run, GateId::Gate1, GateDecision::Approve), Err(DecisionError::OutOfPhase));
+        assert_eq!(apply_gate_decision(&mut run, GateId::Gate1, GateDecision::Reject), Err(DecisionError::OutOfPhase));
+    }
+
+    #[test]
+    fn revise_loop_allows_re_decision() {
+        let mut run = WorkflowRun::new(DeliveryIntent::New);
+        assert_eq!(apply_gate_decision(&mut run, GateId::Gate1, GateDecision::Revise), Ok(DecisionOutcome::Applied));
+        assert_eq!(run.phase, Phase::Ph02);
+        // back inside gate1's allowed phases → the sponsor can now approve
+        assert_eq!(apply_gate_decision(&mut run, GateId::Gate1, GateDecision::Approve), Ok(DecisionOutcome::Applied));
+        assert_eq!(run.phase, Phase::Ph03);
+    }
+
+    #[test]
+    fn duplicate_identical_repost_is_idempotent_noop() {
+        let mut run = WorkflowRun::new(DeliveryIntent::New);
+        assert_eq!(apply_gate_decision(&mut run, GateId::Gate1, GateDecision::Hold), Ok(DecisionOutcome::Applied));
+        let snapshot = run.clone();
+        // same decision while the gate is still decidable → no-op, no second record
+        assert_eq!(apply_gate_decision(&mut run, GateId::Gate1, GateDecision::Hold), Ok(DecisionOutcome::AlreadyApplied));
+        assert_eq!(run, snapshot);
+    }
+
+    #[test]
+    fn terminal_runs_are_sealed() {
+        let mut run = WorkflowRun::new(DeliveryIntent::BugFix);
+        assert_eq!(apply_gate_decision(&mut run, GateId::Gate1, GateDecision::Reject), Ok(DecisionOutcome::Applied));
+        assert_eq!(run.status, RunStatus::ClosedCancelled);
+        assert_eq!(apply_gate_decision(&mut run, GateId::Gate1, GateDecision::Approve), Err(DecisionError::RunClosed));
+        assert_eq!(apply_gate_decision(&mut run, GateId::Gate2, GateDecision::Hold), Err(DecisionError::RunClosed));
+    }
+
+    #[test]
+    fn full_governed_path_is_drivable_through_the_guard() {
+        let mut run = WorkflowRun::new(DeliveryIntent::New);
+        assert_eq!(apply_gate_decision(&mut run, GateId::Gate1, GateDecision::Approve), Ok(DecisionOutcome::Applied));
+        assert_eq!(apply_gate_decision(&mut run, GateId::Gate2, GateDecision::Approve), Ok(DecisionOutcome::Applied));
+        assert_eq!(run.seal_status, SealStatus::Sealed);
+        assert_eq!(apply_gate_decision(&mut run, GateId::Gate3, GateDecision::Revise), Ok(DecisionOutcome::Applied));
+        assert_eq!(run.phase, Phase::Ph05);
+        assert_eq!(apply_gate_decision(&mut run, GateId::Gate3, GateDecision::Approve), Ok(DecisionOutcome::Applied));
+        assert_eq!(run.status, RunStatus::ClosedDone);
     }
 }

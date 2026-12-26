@@ -43,6 +43,34 @@ pub enum RefusalCode {
     CommandNotAllowlisted,
 }
 
+impl RefusalCode {
+    /// Stable machine-readable reason code (Peer Review B acceptance: "a deny returns
+    /// a stable reason code"). Surfaced verbatim in HTTP error bodies.
+    pub fn code(&self) -> &'static str {
+        match self {
+            RefusalCode::RoleNotPermitted => "role_not_permitted",
+            RefusalCode::PathProtected => "path_protected",
+            RefusalCode::CommandNotAllowlisted => "command_not_allowlisted",
+        }
+    }
+}
+
+/// Parse a role from an untrusted string (e.g. the `X-Role` transport header).
+/// Identity claims arrive as text; this is the single admission gate into typed
+/// `Role` values, so callers cannot accidentally invent a variant.
+pub fn parse_role(raw: &str) -> Option<Role> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "sponsor" => Some(Role::Sponsor),
+        "pmo" => Some(Role::Pmo),
+        "designer" => Some(Role::Designer),
+        "coder" => Some(Role::Coder),
+        "qa" | "qa_lead" | "qa-lead" => Some(Role::Qa),
+        "ops" => Some(Role::Ops),
+        "approver" => Some(Role::Approver),
+        _ => None,
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Authorizer (PolicyEng / `Authorizer.can()`)
 // ---------------------------------------------------------------------------
@@ -277,6 +305,28 @@ mod tests {
         assert_eq!(
             shell_allowed("rm -rf /"),
             Err(RefusalCode::CommandNotAllowlisted)
+        );
+    }
+
+    #[test]
+    fn refusal_codes_are_stable_and_role_parsing_is_closed() {
+        assert_eq!(RefusalCode::RoleNotPermitted.code(), "role_not_permitted");
+        assert_eq!(parse_role("Sponsor"), Some(Role::Sponsor));
+        assert_eq!(parse_role("  qa_lead "), Some(Role::Qa));
+        assert_eq!(parse_role("root"), None);
+        assert_eq!(parse_role(""), None);
+    }
+
+    #[test]
+    fn authorizer_can_be_customised() {
+        let mut g = HashMap::new();
+        g.insert(Role::Coder, vec![Action::EditCode]);
+        let a = Authorizer::new(g);
+        assert!(a.can(Role::Coder, Action::EditCode));
+        assert!(!a.can(Role::Coder, Action::ApproveGate));
+        assert_eq!(
+            a.check(Role::Coder, Action::ApproveGate),
+            Err(RefusalCode::RoleNotPermitted)
         );
     }
 }

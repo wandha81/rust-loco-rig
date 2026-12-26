@@ -68,6 +68,17 @@ The frontend reaches these through a **relative prefix**: the Next.js server pro
 or environment-specific URL is needed. Each layer also runs standalone: the frontend
 keeps its own LangGraph/dbSqlite features, and the backend serves its API without the UI.
 
+**Two backends, one frontend contract.** The frontend only depends on the relative
+`/backend/api/*` prefix, so which backend serves it is a deployment decision:
+
+| Mode | Backend | Choose when |
+|---|---|---|
+| **A — rimora full stack** (default) | rimora's own Next.js feature backend (LangGraph, Drizzle/libSQL) | you want the complete enterprise workspace with its own data plane |
+| **B — lightweight Rust** | this Loco × Rig kernel (`src/`) via `LOCO_BACKEND_URL` | your customer wants a small-footprint, single-binary Rust API with governed workflow semantics — no ORM, no external database process; state is in-process today (durable SQLite lands with P0-5) |
+
+The Rust backend is a **second backend API**, not a replacement: both modes serve the same
+governed-run contract above, and each layer still runs standalone.
+
 **Run both layers:**
 
 ```bash
@@ -93,6 +104,22 @@ See `RIMORA-SIMULATION-REVIEW.md` for the backend's design/roadmap and
 - `GET|DELETE /api/conversations/{id}` — read or delete a conversation
 
 Conversations are held in memory and reset when the server restarts. The UI renders model output as text, not HTML.
+
+### Workflow runs API (governed — Rust backend)
+
+Auth is simulated with transport headers: `X-Tenant` (data isolation, default `public`),
+`X-Actor` (display identity), `X-Role` (typed RBAC claim — **required** on decisions; body
+roles are never trusted).
+
+- `POST /api/runs` — create a run: `{ "delivery_intent": "new|enhancement|bugfix" }`
+- `GET /api/runs` — tenant-scoped list
+- `GET /api/runs/{id}` — run + approval records (404 across tenants, so ids don't leak)
+- `POST /api/runs/{id}/decisions` — body `{ "gate": "gate1|gate2|gate3", "decision": "approve|revise|hold|reject", "approver": "name" }`.
+  Requires an `X-Role` authorized for `ApproveGate` (Sponsor, PMO, QA, Ops, Approver in the
+  default policy) → `403` + stable reason code otherwise. Out-of-order decisions on terminal
+  runs → `409` with `out_of_phase` / `run_closed`. An identical re-post is an **idempotent
+  no-op** (no duplicate transition, no duplicate ledger record).
+- `GET /api/runs/{id}/ledger` — hash-chained approval ledger + `chain_valid` tamper indicator
 
 ## Tests
 

@@ -13,7 +13,7 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::services::workflow::{GateDecision, GateId};
 
@@ -101,7 +101,7 @@ impl Ledger {
         artifact_seal: Option<&str>,
         ont_version: &str,
     ) -> LedgerRecord {
-        let mut records = self.records.lock().expect("ledger poisoned");
+        let mut records = self.records.lock().unwrap_or_else(PoisonError::into_inner);
         let prev_hash = records
             .last()
             .map(|r| r.hash.clone())
@@ -129,7 +129,7 @@ impl Ledger {
     pub fn records_for(&self, tenant_id: &str, run_id: &str) -> Vec<LedgerRecord> {
         self.records
             .lock()
-            .expect("ledger poisoned")
+            .unwrap_or_else(PoisonError::into_inner)
             .iter()
             .filter(|r| r.tenant_id == tenant_id && r.run_id == run_id)
             .cloned()
@@ -138,7 +138,7 @@ impl Ledger {
 
     /// Full chain (integrity checks / `/api/ledger` surface).
     pub fn snapshot(&self) -> Vec<LedgerRecord> {
-        self.records.lock().expect("ledger poisoned").clone()
+        self.records.lock().unwrap_or_else(PoisonError::into_inner).clone()
     }
 
     pub fn verify(&self) -> bool {

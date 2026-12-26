@@ -6,7 +6,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, PoisonError, RwLock};
 
 /// The authenticated actor + tenant attached to a request. Simulated auth: HTTP headers
 /// `X-Tenant` / `X-Actor` / `X-Role`; enforcement of *what a role may do* lives in
@@ -33,7 +33,7 @@ impl TenantRunIndex {
     /// Claim ownership of a run. First writer wins; re-registration by another tenant
     /// is ignored (defence against id-collision hijacking).
     pub fn register(&self, tenant_id: &str, run_id: &str) {
-        let mut map = self.owner_of.write().expect("tenant index poisoned");
+        let mut map = self.owner_of.write().unwrap_or_else(PoisonError::into_inner);
         map.entry(run_id.to_string())
             .or_insert_with(|| tenant_id.to_string());
     }
@@ -42,14 +42,14 @@ impl TenantRunIndex {
     pub fn owner_of(&self, run_id: &str) -> Option<String> {
         self.owner_of
             .read()
-            .expect("tenant index poisoned")
+            .unwrap_or_else(PoisonError::into_inner)
             .get(run_id)
             .cloned()
     }
 
     /// All run ids belonging to `tenant_id` (sorted, so listing is deterministic).
     pub fn runs_for(&self, tenant_id: &str) -> Vec<String> {
-        let map = self.owner_of.read().expect("tenant index poisoned");
+        let map = self.owner_of.read().unwrap_or_else(PoisonError::into_inner);
         let mut ids: Vec<String> = map
             .iter()
             .filter(|(_, owner)| owner.as_str() == tenant_id)
