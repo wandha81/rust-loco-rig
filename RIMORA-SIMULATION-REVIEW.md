@@ -324,9 +324,25 @@ of this repository; the Loco × Rig simulation kernel (`src/`) is the **backend 
   `workflow.rs`, two in `policy.rs`.
 - **P0-3 poisoning panics** — all six lock `expect`s in `ledger.rs`/`tenancy.rs` now recover
   via `PoisonError::into_inner` instead of panicking on request paths.
-- **Still open (P1s from the review):** decision orchestration in the handler (use-case
-  extraction), `AiError` String taxonomy on the port, timeout/budget envelope (dormant until a
-  live adapter is wired), tracing instrumentation.
+- **P1-1 use-case extraction** — decision orchestration moved out of the HTTP handler into
+  `services/gates.rs::submit_decision`: tenant check → RBAC → guarded transition → approval
+  record → ledger append in one typed flow (`DecisionContext` in, `DecisionOutcome` or
+  `DecisionFailure::{NotFound,NotPermitted,Illegal}` out). Rig tools, workers, and CLI must
+  call this use case, making authorization bypass **structurally impossible** rather than a
+  convention; the controller now only parses transport input and maps failures to
+  404/403/409. Four orchestration tests (deny-before-mutation, cross-tenant 404,
+  out-of-phase 409, replay no-op with a single ledger record).
+- **P1-2 domain error taxonomy** — the completion port now returns the domain-owned
+  `ModelError` (`NotConfigured` / `Transient{retryable}` / `InvalidOutput` /
+  `ContextWindowExceeded`, with stable `code()` and `retryable()` for the breaker counters);
+  the Rig adapter module maps `AiError → ModelError` at the edge (`ai.rs`), so the port
+  depends only on domain types.
+- **Boundary lint extended** — `scripts/check_boundaries.sh` now covers all **7 core modules**
+  (incl. `gates.rs`); currently green.
+- **Still open:** timeout/budget envelope on the port (dormant until a live adapter is
+  wired), tracing/span instrumentation, P0-4 fixture runner, P0-5 SQLite persistence.
+  41 offline unit tests total (39 kernel + 2 pre-existing); `cargo test` remains the first
+  action in a network-enabled environment.
 
 ## 9. Second backend API (deployment modes)
 

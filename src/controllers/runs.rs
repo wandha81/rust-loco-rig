@@ -1,21 +1,20 @@
-//! HTTP surface for the RIMORA workflow simulation (P0-2 / P0-3 + tenancy + authz).
+//! HTTP surface for the RIMORA workflow simulation (P0-2 / P0-3 + thin delivery, P1-1).
 //!
-//! Exposes runs as first-class resources so the mermaid chart's control flow can be
-//! driven through API calls: create a run, then advance it through gates by posting
-//! decisions. Each decision mutates the run via the **guarded** router entry point
-//! (`workflow::apply_gate_decision`) and appends to the hash-chained approval ledger
-//! (W1) only when a transition actually happened.
+//! Controllers only parse/validate transport inputs, invoke the application use case
+//! (`services::gates::submit_decision`), and map results/errors — no orchestration
+//! lives here. All decision rules (tenant scoping, RBAC, gate legality, idempotency,
+//! ledger records) are enforced inside the use case, which future adapters (Rig
+//! tools, workers) must also go through.
 //!
 //! Tenancy: the `X-Tenant` header carries the simulated tenant; requests without it
 //! belong to the default `public` tenant. Cross-tenant reads return 404 (not 403) so
 //! run ids are not leaked across tenants.
 //!
-//! Authorization (P0-2 hardening): the acting role is a **transport claim in the
-//! `X-Role` header** — never taken from the request body — and must pass the
-//! `Authorizer` policy check (`Action::ApproveGate`) before any state mutation.
-//! Denials return stable reason codes (`policy::RefusalCode::code()`); illegal
-//! transitions (out-of-order gates, terminal runs) return 409 with codes from
-//! `workflow::DecisionError`; duplicate decisions are idempotent no-ops.
+//! Authorization: the acting role is a **transport claim in the `X-Role` header** —
+//! never taken from the request body — parsed into a typed `policy::Role` and checked
+//! by the `Authorizer` inside the use case. Denials return stable reason codes
+//! (`403`); illegal transitions return `409` (`out_of_phase` / `run_closed`);
+//! duplicate decisions are idempotent no-ops.
 
 use axum::{
     extract::Path,
@@ -23,19 +22,16 @@ use axum::{
     response::{IntoResponse, Response},
     Json,
 };
-use chrono::Utc;
 use loco_rs::prelude::{get, post, Routes, SharedStore};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::services::{
+    gates::{self, DecisionContext, DecisionFailure},
     ledger::{Ledger, LedgerRecord},
-    policy::{parse_role, Action, Authorizer},
+    policy::parse_role,
     tenancy::TenantRunIndex,
-    workflow::{
-        self, ApprovalRecord, DecisionError, DecisionOutcome, DeliveryIntent, GateDecision,
-        GateId, RunStore,
-    },
+    workflow::{DeliveryIntent, GateDecision, GateId, RunStore, WorkflowRun},
 };
 
 const DEFAULT_TENANT: &str = "public";
@@ -124,7 +120,7 @@ async fn create_run(
     SharedStore(tenants): SharedStore<TenantRunIndex>,
     headers: HeaderMap,
     Json(body): Json<CreateRunRequest>,
-) -> Json<workflow::WorkflowRun> {
+) -> Json<WorkflowRun> {
     let intent = match body.delivery_intent.to_ascii_lowercase().as_str() {
         "enhancement" => DeliveryIntent::Enhancement,
         "bugfix" | "bug_fix" => DeliveryIntent::BugFix,
@@ -139,7 +135,7 @@ async fn list_runs(
     SharedStore(store): SharedStore<RunStore>,
     SharedStore(tenants): SharedStore<TenantRunIndex>,
     headers: HeaderMap,
-) -> Json<Vec<workflow::WorkflowRun>> {
+) -> Json<Vec<WorkflowRun>> {
     let tenant = tenant_from(&headers);
     let mut runs = Vec::new();
     for id in tenants.runs_for(&tenant) {
@@ -171,32 +167,12 @@ async fn decide(
     SharedStore(store): SharedStore<RunStore>,
     SharedStore(tenants): SharedStore<TenantRunIndex>,
     SharedStore(ledger): SharedStore<Ledger>,
-    SharedStore(authorizer): SharedStore<Authorizer>,
+    SharedStore(authorizer): SharedStore<crate::services::policy::Authorizer>,
     headers: HeaderMap,
     Path(id): Path<String>,
     Json(body): Json<DecisionRequest>,
 ) -> Response {
-    let tenant = tenant_from(&headers);
-    if !tenants.can_read(&tenant, &id) {
-        return not_found("Run not found");
-    }
-
-    // P0-2: role from the transport claim, parsed into the typed enum, then checked
-    // against policy-as-code. Body-supplied roles are never trusted.
-    let role_header = header_value(&headers, "x-role");
-    let Some(role_header) = role_header else {
-        return forbidden("role_not_permitted", "missing X-Role header");
-    };
-    let Some(role) = parse_role(&role_header) else {
-        return forbidden("role_not_permitted", "unknown X-Role header value");
-    };
-    if let Err(refusal) = authorizer.check(role, Action::ApproveGate) {
-        return forbidden(
-            refusal.code(),
-            "this role may not decide gates",
-        );
-    }
-
+    // --- transport parsing only (the use case owns every rule) ---
     let gate = match body.gate.to_ascii_lowercase().as_str() {
         "gate1" => GateId::Gate1,
         "gate2" => GateId::Gate2,
@@ -210,58 +186,43 @@ async fn decide(
         "reject" => GateDecision::Reject,
         other => return bad_request(format!("unknown decision '{other}'")),
     };
+    let Some(role_header) = header_value(&headers, "x-role") else {
+        return forbidden("role_not_permitted", "missing X-Role header");
+    };
+    let Some(role) = parse_role(&role_header) else {
+        return forbidden("role_not_permitted", "unknown X-Role header value");
+    };
     let actor = header_value(&headers, "x-actor").unwrap_or_else(|| {
         if body.approver.is_empty() { "unknown".to_string() } else { body.approver.clone() }
     });
 
-    let ont_version = store.get(&id).await.map(|r| r.ont_version);
-    let applied = store
-        .update(&id, |run| workflow::apply_gate_decision(run, gate, decision))
-        .await;
-    let outcome = match applied {
-        None => return not_found("Run not found"),
-        Some(Err(err)) => {
-            return match err {
-                DecisionError::RunClosed => conflict(
-                    err.code(),
-                    "this run is terminal; its decision history is sealed",
-                ),
-                DecisionError::OutOfPhase => conflict(
-                    err.code(),
-                    "this gate is not decidable in the run's current phase",
-                ),
-            };
-        }
-        Some(Ok(outcome)) => outcome,
+    let ctx = DecisionContext {
+        tenant_id: tenant_from(&headers),
+        actor,
+        role,
+        role_label: role_header,
     };
 
-    // The ledger records real transitions only — replays are already no-ops.
-    if outcome == DecisionOutcome::Applied {
-        store
-            .record_approval(
-                &id,
-                ApprovalRecord {
-                    gate: body.gate.clone(),
-                    approver: actor.clone(),
-                    role: role_header.clone(),
-                    decision: body.decision.clone(),
-                    created_at: Utc::now(),
+    match gates::submit_decision(
+        &tenants, &store, &ledger, &authorizer, &ctx, &id, gate, decision,
+    )
+    .await
+    {
+        Ok(_) => {}
+        Err(DecisionFailure::NotFound) => return not_found("Run not found"),
+        Err(DecisionFailure::NotPermitted { code }) => {
+            return forbidden(code, "this role may not decide gates");
+        }
+        Err(DecisionFailure::Illegal { code }) => {
+            return conflict(
+                code,
+                if code == "run_closed" {
+                    "this run is terminal; its decision history is sealed"
+                } else {
+                    "this gate is not decidable in the run's current phase"
                 },
-            )
-            .await;
-
-        // W1: every gate decision is recorded with approver, role, ont version, and
-        // the hash chain makes the record tamper-evident. (Artifact seal wired in P0-4.)
-        ledger.append(
-            &tenant,
-            &id,
-            gate,
-            &actor,
-            &role_header,
-            decision,
-            None,
-            ont_version.as_deref().unwrap_or("unknown"),
-        );
+            );
+        }
     }
 
     match store.view(&id).await {

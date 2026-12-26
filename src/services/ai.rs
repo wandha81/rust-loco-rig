@@ -1,5 +1,7 @@
 use std::env;
 
+use crate::services::model::ModelError;
+
 use rig::{
     agent::Agent,
     client::Nothing,
@@ -39,6 +41,22 @@ pub struct AiService {
 pub enum AiError {
     Unconfigured(String),
     Provider(String),
+}
+
+/// Adapter-side mapping (P1-2): the delivery/legacy chat error becomes the
+/// domain-owned port error here, at the edge — the port itself never depends on
+/// this module.
+impl From<AiError> for ModelError {
+    fn from(value: AiError) -> Self {
+        match value {
+            AiError::Unconfigured(message) => ModelError::NotConfigured { message },
+            AiError::Provider(message) => ModelError::Transient {
+                kind: "provider".to_string(),
+                retryable: true,
+                message,
+            },
+        }
+    }
 }
 
 #[derive(Serialize)]

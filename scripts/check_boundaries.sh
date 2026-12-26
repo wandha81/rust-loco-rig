@@ -10,6 +10,7 @@ CORE=(
   src/services/model.rs
   src/services/workflow.rs
   src/services/policy.rs
+  src/services/gates.rs
   src/services/seal.rs
   src/services/ledger.rs
   src/services/tenancy.rs

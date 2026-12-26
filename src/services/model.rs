@@ -13,7 +13,43 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 
-use crate::services::ai::AiError;
+// ---------------------------------------------------------------------------
+// Domain failure taxonomy (the port's error contract — P1-2)
+// ---------------------------------------------------------------------------
+
+/// Domain-owned failure taxonomy for the completion port: deterministic,
+/// transient, and contract failures are distinguishable without parsing strings.
+/// The Rig adapter maps its SDK errors into this type at the edge (`ai.rs`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[allow(dead_code)] // variants/methods are taken up by adapters as they land
+pub enum ModelError {
+    /// No provider is configured (setup problem, not a run failure).
+    NotConfigured { message: String },
+    /// Transient I/O / provider trouble; `retryable` feeds the breaker counters.
+    Transient { kind: String, retryable: bool, message: String },
+    /// The provider answered but violated the output contract.
+    InvalidOutput { why: String },
+    /// The request exceeded the model's context window.
+    ContextWindowExceeded { limit_tokens: u64 },
+}
+
+#[allow(dead_code)]
+impl ModelError {
+    /// Stable machine-readable reason code.
+    pub fn code(&self) -> &'static str {
+        match self {
+            ModelError::NotConfigured { .. } => "model_not_configured",
+            ModelError::Transient { .. } => "model_transient",
+            ModelError::InvalidOutput { .. } => "model_invalid_output",
+            ModelError::ContextWindowExceeded { .. } => "model_context_window",
+        }
+    }
+
+    /// Whether the caller should retry (drives the workflow breaker counters).
+    pub fn retryable(&self) -> bool {
+        matches!(self, ModelError::Transient { retryable: true, .. })
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Domain message type (the port's contract — not any SDK's)
@@ -93,14 +129,15 @@ pub struct TokenUsage {
 // ---------------------------------------------------------------------------
 
 /// Provider-neutral completion interface. Both the real Rig-backed agents and the
-/// offline `FakeModel` implement this; the contract uses only domain types.
+/// offline `FakeModel` implement this; the contract uses only domain types
+/// (`Turn` in, `CompletionResult`/`ModelError` out).
 #[async_trait]
 pub trait ChatModel: Send + Sync {
     async fn complete(
         &self,
         prompt: String,
         history: Vec<Turn>,
-    ) -> Result<CompletionResult, AiError>;
+    ) -> Result<CompletionResult, ModelError>;
 }
 
 // ---------------------------------------------------------------------------
@@ -197,7 +234,7 @@ impl ChatModel for FakeModel {
         &self,
         prompt: String,
         _history: Vec<Turn>,
-    ) -> Result<CompletionResult, AiError> {
+    ) -> Result<CompletionResult, ModelError> {
         let role = extract_role(&prompt);
         let mut counters = self.fail_counters.lock().await;
         for s in &self.scenario.steps {
@@ -212,9 +249,14 @@ impl ChatModel for FakeModel {
             let counter = counters.entry(format!("{}:{}", s.role, s.phase.clone().unwrap_or_default())).or_insert(0);
             if *counter < s.fail_times {
                 *counter += 1;
-                return Err(AiError::Provider(
-                    s.fail_with.clone().unwrap_or_else(|| "injected transient failure".to_string()),
-                ));
+                return Err(ModelError::Transient {
+                    kind: "injected".to_string(),
+                    retryable: true,
+                    message: s
+                        .fail_with
+                        .clone()
+                        .unwrap_or_else(|| "injected transient failure".to_string()),
+                });
             }
             return Ok(CompletionResult {
                 text: s.response.clone(),
@@ -257,8 +299,10 @@ mod tests {
         let p = "@role:QaLead ph05 run the sealed suite".to_string();
         let e1 = m.complete(p.clone(), vec![]).await.unwrap_err();
         let e2 = m.complete(p.clone(), vec![]).await.unwrap_err();
-        assert!(matches!(e1, AiError::Provider(ref s) if s.contains("FLAKE")));
-        assert!(matches!(e2, AiError::Provider(_)));
+        assert!(matches!(e1, ModelError::Transient { ref message, .. } if message.contains("FLAKE")));
+        assert!(matches!(e2, ModelError::Transient { retryable: true, .. }));
+        assert_eq!(e1.code(), "model_transient");
+        assert!(e1.retryable());
         let ok = m.complete(p, vec![Turn::assistant("prior")]).await.unwrap();
         assert!(ok.text.starts_with("QA:"));
     }
