@@ -1,0 +1,1 @@
+ALTER TABLE `project_delegation_runs` ADD `decision_note` text;

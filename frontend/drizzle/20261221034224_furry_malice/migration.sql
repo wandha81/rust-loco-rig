@@ -1,0 +1,1 @@
+ALTER TABLE `project_delegation_runs` ADD `lifecycle_pending_review_json` text;

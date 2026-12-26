@@ -4,3 +4,8 @@
 *.sqlite-shm
 *.sqlite-wal
 .DS_Store
+
+# ---- Frontend (rimora Next.js) build artifacts — safety net; see frontend/.gitignore ----
+node_modules/
+.next/
+tsconfig.tsbuildinfo

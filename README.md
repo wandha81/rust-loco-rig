@@ -43,6 +43,47 @@ A database-free Rust web application using **Loco 1.4.0** for the web layer and 
 
 The `.env` file is a template for your shell, not an automatic Loco configuration file. If your environment already provides the variables, you can skip that file and run `cargo run` directly.
 
+## Monorepo layout: two layers
+
+This repository is a two-layer system:
+
+| Layer | Path | Stack | Port |
+|---|---|---|---|
+| **Frontend** — the RIMORA enterprise workspace UI | [`frontend/`](frontend/) (vendored from [syukri-radius/rimora](https://github.com/syukri-radius/rimora)) | Next.js + TypeScript, LangGraph, Drizzle/libSQL | 3000 |
+| **Backend** — the governed workflow simulation kernel | this directory (`src/`) | Rust, Loco 1.4 + Rig 0.27 | 5150 |
+
+**Boundary contract.** The backend owns governed workflow state as a REST resource:
+
+```
+POST   /api/runs                 create a run (delivery_intent: new|enhancement|bugfix)
+GET    /api/runs                 list runs (tenant-scoped; X-Tenant header)
+GET    /api/runs/{id}            run + approval records (404 across tenants)
+POST   /api/runs/{id}/decisions  apply a gate decision {gate, decision, approver, role}
+GET    /api/runs/{id}/ledger     hash-chained approval ledger + chain_valid
+```
+
+The frontend reaches these through a **relative prefix**: the Next.js server proxies
+`/backend/api/*` → `LOCO_BACKEND_URL` (default `http://127.0.0.1:5150`) — see
+`frontend/next.config.ts`. The browser never calls a backend host directly, so no CORS
+or environment-specific URL is needed. Each layer also runs standalone: the frontend
+keeps its own LangGraph/dbSqlite features, and the backend serves its API without the UI.
+
+**Run both layers:**
+
+```bash
+# backend (this directory): see "Run locally" above; listens on 0.0.0.0:5150
+cargo run --bin loco_rig_chat-cli
+
+# frontend: Node >= 22
+cd frontend
+npm ci
+npm run db:migrate
+LOCO_BACKEND_URL=http://127.0.0.1:5150 npm run dev   # http://localhost:3000
+```
+
+See `RIMORA-SIMULATION-REVIEW.md` for the backend's design/roadmap and
+`RIMORA-PEER-REVIEWS.md` for the review record.
+
 ## API
 
 - `GET /` — embedded chat UI

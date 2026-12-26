@@ -1,0 +1,1 @@
+ALTER TABLE `sdlc_artifacts` ADD `storage_path` text;

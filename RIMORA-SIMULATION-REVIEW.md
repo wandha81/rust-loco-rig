@@ -282,3 +282,26 @@ resolution.
   `ed25519`, `hmac`; treat those as network-enabled-build additions.
 - **Caveat:** the sandbox has no `cargo` toolchain, so the new code is written but not yet compiled
   here. Verify with `cargo test` (offline, fake provider) once a toolchain is available.
+
+---
+
+## 8. Frontend layer (vendored rimora)
+
+The upstream [syukri-radius/rimora](https://github.com/syukri-radius/rimora) application — the
+Next.js enterprise workspace (LangGraph agents, Drizzle/libSQL, MCP servers, OTel, Python
+DeepAgent sidecar + sandbox worker) — is vendored under `frontend/` and is the **frontend layer**
+of this repository; the Loco × Rig simulation kernel (`src/`) is the **backend layer**.
+
+- **Boundary:** the backend owns governed workflow state (`/api/runs`, decisions, ledger).
+  The frontend reaches it through a relative prefix: `frontend/next.config.ts` proxies
+  `/backend/api/:path*` → `LOCO_BACKEND_URL` (default `http://127.0.0.1:5150`), so the browser
+  makes no cross-origin or host-specific call.
+- **Independence preserved:** rimora keeps its own features/workers/sidecar; the backend serves
+  its API with or without the UI. Nothing in the Rust `src/services` core imports the frontend.
+- **Provenance:** vendored verbatim (minus `.git`) from the upstream repo; only
+  `frontend/next.config.ts` (backend rewrite), `frontend/.env.example` (`LOCO_BACKEND_URL`),
+  the root `.gitignore`, and this document were touched. Architecture decisions for the rimora
+  app itself live in `frontend/docs/adr/` and `frontend/AGENTS.md`.
+- **Unchanged from the roadmap:** the P0 blockers found in the PR-1 architecture review
+  (port purity, decision-endpoint authz, poisoned-lock `expect`s) are still open on the backend
+  side; the frontend vendoring does not address them.
