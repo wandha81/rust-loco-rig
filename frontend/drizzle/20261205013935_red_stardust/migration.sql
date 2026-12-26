@@ -1,0 +1,1 @@
+ALTER TABLE `ai_calls` ADD `body_storage` text DEFAULT 'inline' NOT NULL;

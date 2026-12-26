@@ -1,0 +1,1 @@
+ALTER TABLE `skills` ADD `skill_file_path` text;

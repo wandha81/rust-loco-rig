@@ -1,0 +1,57 @@
+# RIMORA test sandbox — one throwaway container per test run.
+#
+# Hardening mirrors the production compose file (compose.yaml) and adds the two
+# things a test runner needs: a scratch tree and no route to the network.
+#
+#   ./scripts/test-sandbox.sh unit      # node --test, offline
+#   ./scripts/test-sandbox.sh e2e       # next build + Playwright, loopback only
+#   ./scripts/test-sandbox.sh shell     # interactive, same tree
+#
+# `network_mode: none` still provides loopback, which is all Playwright and the
+# Next server need. Set RIMORA_TEST_NETWORK=bridge only when a profile genuinely
+# needs egress (e.g. a future dependency audit), and say why in the PR.
+#
+# One service, profile chosen by RIMORA_TEST_PROFILE: keeping the docker-compose
+# features used here to plain keys and variables means every YAML parser and
+# every `docker compose` version reads this file the same way.
+
+name: rimora-test-sandbox
+
+services:
+  sandbox:
+    build:
+      context: ../..
+      dockerfile: docker/test-sandbox/Dockerfile
+    image: rimora-test-sandbox:local
+    init: true
+    command: ["${RIMORA_TEST_PROFILE:-unit}"]
+    network_mode: "${RIMORA_TEST_NETWORK:-none}"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 512
+    mem_limit: "${RIMORA_TEST_MEMORY:-4g}"
+    cpus: "${RIMORA_TEST_CPUS:-2}"
+    # Chromium crashes with the default 64 MB /dev/shm.
+    shm_size: "1g"
+    environment:
+      TZ: UTC
+      HOME: /tmp/home
+      SANDBOX_WORKSPACE: /workspace
+      SANDBOX_WORK: /work
+      SANDBOX_DEPS: /opt/rimora-deps/node_modules
+      RIMORA_E2E_SMOKE: "${RIMORA_E2E_SMOKE:-0}"
+    volumes:
+      # Read-only: the sandbox tests the checkout, it never edits it.
+      - ../..:/workspace:ro
+      # Wiped and re-staged by run.sh on every invocation.
+      - work:/work
+      - artifacts:/artifacts
+    tmpfs:
+      - /tmp:size=1g,mode=1777
+
+volumes:
+  work:
+  artifacts:

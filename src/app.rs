@@ -12,7 +12,14 @@ use loco_rs::{
 
 use crate::{
     controllers,
-    services::{ai::AiService, conversations::ConversationStore},
+    services::{
+        ai::AiService,
+        conversations::ConversationStore,
+        ledger::Ledger,
+        policy::Authorizer,
+        tenancy::TenantRunIndex,
+        workflow::RunStore,
+    },
 };
 
 pub struct App;
@@ -36,7 +43,9 @@ impl Hooks for App {
     }
 
     fn routes(_ctx: &AppContext) -> AppRoutes {
-        AppRoutes::with_default_routes().add_route(controllers::chat::routes())
+        AppRoutes::with_default_routes()
+            .add_route(controllers::chat::routes())
+            .add_route(controllers::runs::routes())
     }
 
     async fn after_context(ctx: AppContext) -> Result<AppContext> {
@@ -44,6 +53,10 @@ impl Hooks for App {
         // state out of the request handlers and out of global statics.
         ctx.shared_store.insert(AiService::from_env());
         ctx.shared_store.insert(ConversationStore::default());
+        ctx.shared_store.insert(RunStore::new());
+        ctx.shared_store.insert(TenantRunIndex::new());
+        ctx.shared_store.insert(Ledger::new());
+        ctx.shared_store.insert(Authorizer::default_policy());
         Ok(ctx)
     }
 

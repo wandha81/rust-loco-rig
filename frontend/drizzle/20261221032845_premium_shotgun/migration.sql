@@ -1,0 +1,2 @@
+ALTER TABLE `project_delegation_runs` ADD `lifecycle_pending_actor_id` integer REFERENCES agents(id) ON DELETE SET NULL;--> statement-breakpoint
+ALTER TABLE `project_delegation_runs` ADD `lifecycle_gate_expires_at` integer;

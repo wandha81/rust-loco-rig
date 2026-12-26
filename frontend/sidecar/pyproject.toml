@@ -1,0 +1,51 @@
+[build-system]
+requires = ["setuptools==80.9.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "rimora-deepagent-sidecar"
+version = "0.1.0"
+description = "RIMORA Phase 1B constrained Python DeepAgents sidecar (no-op foundation)"
+requires-python = ">=3.11,<3.12"
+license = { text = "MIT" }
+dependencies = [
+  "deepagents==0.7.44",
+  "langgraph==1.2.25",
+  "langchain==1.5.2",
+  "langchain-core==1.8.5",
+  "fastapi==0.165.0",
+  "uvicorn==0.55.0",
+  "pydantic==2.14.4",
+  "opentelemetry-api==1.45.3",
+]
+
+[project.optional-dependencies]
+dev = [
+  "pytest==9.2.0",
+  "httpx==0.29.0",
+  "ruff==0.17.6",
+  "pip-tools==7.7.0",
+  "opentelemetry-sdk==1.45.3",
+]
+
+[tool.setuptools]
+packages = ["app"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "S"]
+ignore = ["S101"]  # assert is expected in tests
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+
+[tool.pip-tools]
+generate-hashes = true
+# Retain transitive extras so clean --require-hashes installs resolve their pinned distributions.
+strip-extras = false
+no-header = true
+resolver = "backtracking"

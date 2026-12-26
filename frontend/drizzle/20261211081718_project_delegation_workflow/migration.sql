@@ -1,0 +1,1 @@
+ALTER TABLE `projects` ADD `delegation_workflow_id` integer REFERENCES workflow_definitions(id) ON DELETE SET NULL;

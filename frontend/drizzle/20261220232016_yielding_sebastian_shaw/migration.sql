@@ -1,0 +1,2 @@
+ALTER TABLE `project_delegation_runs` ADD `delivery_mode` text DEFAULT 'NEW' NOT NULL;--> statement-breakpoint
+ALTER TABLE `project_delegation_runs` ADD `lifecycle_route_json` text DEFAULT '[]' NOT NULL;

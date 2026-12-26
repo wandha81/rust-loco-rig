@@ -1,0 +1,292 @@
+# RIMORA — production-oriented Compose stack (M2)
+#
+# Boundaries this file is responsible for:
+#   * Secrets are runtime-only. They come from `.env` (git-ignored) or the orchestrator, never
+#     from a committed value and never from the image.
+#   * The tool root is a dedicated host directory mounted at `/toolspace`, separate from the
+#     database volume at `/data`. Neither is the repository, the home directory or the host root.
+#   * The container runs as the non-root `rimora` user with `no-new-privileges`, a read-only root
+#     filesystem and a writable `tmpfs` for `/tmp`.
+#   * No Docker socket. No privileged mode. Only port 3000 is published.
+#
+# `RIMORA_TOOL_HOST_DIR` is required for file tooling: the app refuses file access when
+# `/toolspace` is absent, so leaving the variable unset yields a container with the capability
+# disabled rather than a container with the wrong directory mounted.
+#
+# Development mail: `docker compose --profile dev up` adds Mailpit, a local SMTP sink with a web
+# inbox at http://localhost:8025. Mailpit is not a production delivery service; a real deployment
+# points EMAIL_SMTP_HOST at an operator-provided relay.
+
+services:
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: rimora:local
+    restart: unless-stopped
+    ports:
+      - "3000:3000"
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      NODE_ENV: production
+      HOSTNAME: 0.0.0.0
+      PORT: "3000"
+      DATABASE_URL: file:/data/rimora.db
+      # Bodies share the DB volume on purpose; never place inside TOOLSPACE_ROOT.
+      AI_CALL_BLOB_ROOT: ${AI_CALL_BLOB_ROOT:-/data}
+      # Managed SKILL.md files share the DB volume for the same durability reason.
+      SKILLS_ROOT: ${SKILLS_ROOT:-/data/skills}
+      TOOLSPACE_ROOT: /toolspace
+      # Every harness flag defaults to off; a deployment turns on exactly what it needs.
+      TOOL_HARNESS_ENABLED: "${TOOL_HARNESS_ENABLED:-0}"
+      AI_TOOL_CALLS_ENABLED: "${AI_TOOL_CALLS_ENABLED:-0}"
+      TOOL_FILES_ENABLED: "${TOOL_FILES_ENABLED:-0}"
+      TOOL_DATABASE_ENABLED: "${TOOL_DATABASE_ENABLED:-0}"
+      SANDBOX_ENABLED: "${SANDBOX_ENABLED:-false}"
+      SANDBOX_GOVERNANCE_ENABLED: "${SANDBOX_GOVERNANCE_ENABLED:-false}"
+      SANDBOX_ALLOWED_COMMANDS: "${SANDBOX_ALLOWED_COMMANDS:-}"
+      SANDBOX_WORKER_URL: "${SANDBOX_WORKER_URL:-http://sandbox-worker:8080}"
+      SANDBOX_AUTH_KEYRING: "${SANDBOX_AUTH_KEYRING:-}"
+      SANDBOX_AUTH_ACTIVE_KEY_ID: "${SANDBOX_AUTH_ACTIVE_KEY_ID:-}"
+      SANDBOX_ALLOWED_PROJECTS: "${SANDBOX_ALLOWED_PROJECTS:-}"
+      # P-2 bounded execution worker (sandbox.v2) client controls. Default off; the
+      # worker is a separate `sandbox-exec` profile with its own keyring. These flags
+      # never relax cr-graph governance: autonomous execution stays refused and every
+      # run still requires a real staff session, project membership and allowlists.
+      SANDBOX_EXEC_ENABLED: "${SANDBOX_EXEC_ENABLED:-false}"
+      SANDBOX_EXEC_GOVERNANCE_ENABLED: "${SANDBOX_EXEC_GOVERNANCE_ENABLED:-false}"
+      SANDBOX_EXEC_ALLOWED_PROJECTS: "${SANDBOX_EXEC_ALLOWED_PROJECTS:-}"
+      SANDBOX_EXEC_ALLOWED_TOOLS: "${SANDBOX_EXEC_ALLOWED_TOOLS:-}"
+      SANDBOX_EXEC_WORKER_URL: "${SANDBOX_EXEC_WORKER_URL:-http://sandbox-exec-worker:8080}"
+      SANDBOX_EXEC_AUTH_KEYRING: "${SANDBOX_EXEC_AUTH_KEYRING:-}"
+      SANDBOX_EXEC_AUTH_ACTIVE_KEY_ID: "${SANDBOX_EXEC_AUTH_ACTIVE_KEY_ID:-}"
+      # Phase 1B sidecar client. Default off; the sidecar is a separate profile and
+      # receives none of the app's database, provider, approval, session, or MCP secrets.
+      DEEPAGENT_SIDECAR_ENABLED: "${DEEPAGENT_SIDECAR_ENABLED:-false}"
+      DEEPAGENT_SIDECAR_URL: "${DEEPAGENT_SIDECAR_URL:-http://deepagent-sidecar:8080}"
+      DEEPAGENT_SIDECAR_TIMEOUT_MS: "${DEEPAGENT_SIDECAR_TIMEOUT_MS:-2000}"
+      DEEPAGENT_SIDECAR_AUTH_KEYRING: "${DEEPAGENT_SIDECAR_AUTH_KEYRING:-}"
+      DEEPAGENT_SIDECAR_AUTH_ACTIVE_KEY_ID: "${DEEPAGENT_SIDECAR_AUTH_ACTIVE_KEY_ID:-}"
+      # MCP bot tokens are HMAC-signed with a separate runtime secret; never bake either value in.
+      MCP_AUTH_SECRET: "${MCP_AUTH_SECRET:-}"
+      MCP_AGENT_TOKEN: "${MCP_AGENT_TOKEN:-}"
+      # Telegram ingress (M3). Credentials are read from the runtime environment only; the
+      # defaults keep the channel off, and a missing/weak secret makes the harness fail closed.
+      TELEGRAM_ENABLED: "${TELEGRAM_ENABLED:-0}"
+      TELEGRAM_BOT_TOKEN: "${TELEGRAM_BOT_TOKEN:-}"
+      TELEGRAM_WEBHOOK_SECRET: "${TELEGRAM_WEBHOOK_SECRET:-}"
+      TOOL_APPROVER_TELEGRAM_IDS: "${TOOL_APPROVER_TELEGRAM_IDS:-}"
+      APP_URL: "${APP_URL:-http://localhost:3000}"
+    volumes:
+      # Database persistence, separate from the tool root by design.
+      - rimora-db:/data
+      # The only directory the file capability may touch, and a *distinct* mount from `/data`.
+      #
+      # `RIMORA_TOOL_HOST_DIR` is required for file tooling (see the header). A named volume is
+      # used as the fallback so that a deployment which forgets it gets an isolated, empty tool
+      # root and the file capability stays effectively unused — never the repository root, the
+      # home directory or any other host path.
+      - type: bind
+        source: ${RIMORA_TOOL_HOST_DIR:-./toolspace-dev}
+        target: /toolspace
+        read_only: false
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    # `next start` only reads the build; a read-only root keeps a compromise from writing
+    # anywhere except the two declared mounts and the tmpfs below.
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:3000/api/health"]
+      interval: 30s
+      timeout: 5s
+      start_period: 40s
+      retries: 3
+    networks:
+      - default
+      - sidecar-internal
+      - sandbox-internal
+      - sandbox-exec-internal
+
+  # Durable Node workers (WP5): the combined supervisor composition from the same image.
+  # It shares the app's database volume so its claim loops see the same durable queues, and
+  # it is profile-gated so the default stack is unchanged. No host port is published.
+  workers:
+    profiles: ["workers"]
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: rimora:local
+    command: ["npm", "run", "workers"]
+    restart: unless-stopped
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      NODE_ENV: production
+      DATABASE_URL: file:/data/rimora.db
+      # Same data roots as the app service; bodies and skills share the DB volume.
+      AI_CALL_BLOB_ROOT: ${AI_CALL_BLOB_ROOT:-/data}
+      SKILLS_ROOT: ${SKILLS_ROOT:-/data/skills}
+      TOOLSPACE_ROOT: /toolspace
+    volumes:
+      - rimora-db:/data
+      - type: bind
+        source: ${RIMORA_TOOL_HOST_DIR:-./toolspace-dev}
+        target: /toolspace
+        read_only: false
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+    networks:
+      - default
+      - sidecar-internal
+      - sandbox-internal
+      - sandbox-exec-internal
+
+  # CR-2E fixed in-process wc/SHA-256 worker; opt-in profile, no host port or host mounts.
+  sandbox-worker:
+    build:
+      context: ./sandbox-worker
+      dockerfile: Dockerfile
+    image: rimora-sandbox-worker:local
+    profiles: ["sandbox"]
+    restart: "no"
+    environment:
+      SANDBOX_PORT: "8080"
+      SANDBOX_AUTH_KEYRING: "${SANDBOX_AUTH_KEYRING:-}"
+      SANDBOX_AUTH_ACTIVE_KEY_ID: "${SANDBOX_AUTH_ACTIVE_KEY_ID:-}"
+      SANDBOX_ALLOWED_PROJECTS: "${SANDBOX_ALLOWED_PROJECTS:-}"
+      SANDBOX_ALLOWED_COMMANDS: "${SANDBOX_ALLOWED_COMMANDS:-}"
+      SANDBOX_MAX_CONCURRENCY: "${SANDBOX_MAX_CONCURRENCY:-2}"
+    networks: [sandbox-internal]
+    security_opt:
+      - no-new-privileges:true
+    cap_drop: [ALL]
+    read_only: true
+    tmpfs:
+      - /tmp:size=32m,mode=1777
+    pids_limit: 32
+    mem_limit: 128m
+    cpus: 0.25
+    healthcheck:
+      test: ["CMD", "python", "-c", "import socket; s=socket.create_connection(('127.0.0.1',8080),2); s.close()"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+
+  # P-2 bounded execution worker (sandbox.v2): per-run ephemeral worktrees, argv-only
+  # allowlisted toolchain, bounded patch artifacts. Opt-in profile, no host port or host
+  # mounts, own internal network and own keyring; it is never a fallback for sandbox.v1,
+  # the sidecar, or any host execution path.
+  sandbox-exec-worker:
+    build:
+      context: ./sandbox-worker
+      dockerfile: Dockerfile
+      target: exec
+    image: rimora-sandbox-exec-worker:local
+    profiles: ["sandbox-exec"]
+    restart: "no"
+    environment:
+      SANDBOX_EXEC_PORT: "8080"
+      SANDBOX_EXEC_AUTH_KEYRING: "${SANDBOX_EXEC_AUTH_KEYRING:-}"
+      SANDBOX_EXEC_AUTH_ACTIVE_KEY_ID: "${SANDBOX_EXEC_AUTH_ACTIVE_KEY_ID:-}"
+      SANDBOX_EXEC_ALLOWED_PROJECTS: "${SANDBOX_EXEC_ALLOWED_PROJECTS:-}"
+      SANDBOX_EXEC_ALLOWED_TOOLS: "${SANDBOX_EXEC_ALLOWED_TOOLS:-}"
+      SANDBOX_EXEC_MAX_CONCURRENCY: "${SANDBOX_EXEC_MAX_CONCURRENCY:-1}"
+    networks: [sandbox-exec-internal]
+    security_opt:
+      - no-new-privileges:true
+    cap_drop: [ALL]
+    read_only: true
+    tmpfs:
+      - /tmp:size=128m,mode=1777
+    pids_limit: 64
+    mem_limit: 384m
+    cpus: 0.50
+    healthcheck:
+      test: ["CMD", "python", "-c", "import socket; s=socket.create_connection(('127.0.0.1',8080),2); s.close()"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+
+  # Phase 1B constrained Python DeepAgents sidecar. It is not started unless the
+  # `sidecar` profile is selected, publishes no host port, has no volumes, and
+  # receives only SIDECAR_* configuration.
+  deepagent-sidecar:
+    build:
+      context: ./sidecar
+      dockerfile: Dockerfile
+    image: rimora-deepagent-sidecar:local
+    profiles: ["sidecar"]
+    restart: unless-stopped
+    networks:
+      - sidecar-internal
+    environment:
+      SIDECAR_ENABLED: "${SIDECAR_ENABLED:-false}"
+      SIDECAR_PORT: "8080"
+      SIDECAR_CONTRACT_VERSION: "sidecar.v1"
+      SIDECAR_AUTH_KEYRING: "${DEEPAGENT_SIDECAR_AUTH_KEYRING:-}"
+      SIDECAR_AUTH_ACTIVE_KEY_ID: "${DEEPAGENT_SIDECAR_AUTH_ACTIVE_KEY_ID:-}"
+      SIDECAR_MAX_BODY_BYTES: "${SIDECAR_MAX_BODY_BYTES:-16384}"
+      SIDECAR_REQUEST_TIMEOUT_MS: "${SIDECAR_REQUEST_TIMEOUT_MS:-1000}"
+      SIDECAR_IDEMPOTENCY_TTL_SECONDS: "${SIDECAR_IDEMPOTENCY_TTL_SECONDS:-600}"
+      SIDECAR_IDEMPOTENCY_MAX_ENTRIES: "${SIDECAR_IDEMPOTENCY_MAX_ENTRIES:-1024}"
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m,mode=1777
+    pids_limit: 64
+    mem_limit: 256m
+    cpus: 0.50
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    healthcheck:
+      test: ["CMD", "python", "-m", "app.healthcheck"]
+      interval: 30s
+      timeout: 5s
+      start_period: 20s
+      retries: 3
+
+  # Development-only SMTP sink. `axllent/mailpit` serves the inbox on 8025 and SMTP on 1025.
+  # Enable with `docker compose --profile dev up`, then set EMAIL_SMTP_HOST=mailpit and
+  # EMAIL_SMTP_PORT=1025 in `.env` for local approval-mail testing.
+  mailpit:
+    image: axllent/mailpit:v1.27.8
+    restart: unless-stopped
+    profiles: ["dev"]
+    ports:
+      - "8025:8025"
+      - "1025:1025"
+    environment:
+      MP_SMTP_AUTH_ACCEPT_ANY: "1"
+      MP_SMTP_AUTH_ALLOW_INSECURE: "1"
+
+networks:
+  # No external route. Only the app and sidecar attach; the sidecar has no
+  # published port and no other network interface.
+  sidecar-internal:
+    internal: true
+  sandbox-internal:
+    internal: true
+  sandbox-exec-internal:
+    internal: true
+
+volumes:
+  rimora-db:
+    # A named volume keeps the SQLite file out of the tool root and out of the image.
