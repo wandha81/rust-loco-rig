@@ -1,0 +1,98 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="A Rust Loco web application powered by a Rig AI agent">
+  <title>Loco × Rig — AI chat</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <div class="app-shell">
+    <aside class="sidebar" aria-label="Conversations">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">R</div>
+        <div>
+          <div class="brand-name">loco <span>×</span> rig</div>
+          <div class="brand-subtitle">Rust AI workspace</div>
+        </div>
+      </div>
+
+      <button id="new-chat" class="new-chat" type="button">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>
+        New conversation
+      </button>
+
+      <div class="sidebar-label">Recent conversations</div>
+      <div id="conversation-list" class="conversation-list">
+        <div class="sidebar-empty">No conversations yet</div>
+      </div>
+
+      <div class="sidebar-footer">
+        <span class="status-dot" id="sidebar-status-dot"></span>
+        <span id="sidebar-status">Checking provider…</span>
+      </div>
+    </aside>
+
+    <main class="main-panel">
+      <header class="topbar">
+        <div>
+          <div class="eyebrow">LOCO ROUTES · RIG AGENT</div>
+          <h1>AI conversation</h1>
+        </div>
+        <div id="provider-pill" class="provider-pill">
+          <span class="status-dot" id="provider-status-dot"></span>
+          <span id="provider-status">Connecting</span>
+        </div>
+      </header>
+
+      <section id="setup-banner" class="setup-banner" hidden aria-live="polite">
+        <div class="setup-icon" aria-hidden="true">!</div>
+        <div class="setup-copy">
+          <strong>Connect an AI provider to start chatting</strong>
+          <p id="setup-message">Set the provider environment variables and restart the server.</p>
+          <details>
+            <summary>Show setup examples</summary>
+            <div class="setup-example">
+              <p><b>OpenAI or an OpenAI-compatible gateway</b></p>
+              <code>AI_PROVIDER=openai<br>OPENAI_API_KEY=your-key<br>AI_MODEL=gpt-4o-mini</code>
+              <p><b>Local Ollama</b></p>
+              <code>AI_PROVIDER=ollama<br>AI_MODEL=llama3.2<br>OLLAMA_API_BASE_URL=http://localhost:11434</code>
+              <p class="muted">Ollama must be running on the machine where the Rust server runs.</p>
+            </div>
+          </details>
+        </div>
+      </section>
+
+      <section class="chat-area" aria-label="Chat messages">
+        <div id="message-list" class="message-list">
+          <div id="empty-state" class="empty-state">
+            <div class="empty-orbit" aria-hidden="true"><span></span><span></span><span></span></div>
+            <h2>What can I help with?</h2>
+            <p>Ask a question, explore an idea, or get a hand with Rust code.</p>
+            <div class="suggestions">
+              <button type="button" class="suggestion" data-prompt="Explain Rust ownership with a small example">Explain Rust ownership</button>
+              <button type="button" class="suggestion" data-prompt="Write a haiku about a reliable web application">Write a haiku about reliable software</button>
+              <button type="button" class="suggestion" data-prompt="What can you help me build with Loco and Rig?">Explore Loco + Rig</button>
+            </div>
+          </div>
+          <div id="messages" class="messages"></div>
+        </div>
+      </section>
+
+      <footer class="composer-area">
+        <div id="error-toast" class="error-toast" role="alert" hidden></div>
+        <form id="chat-form" class="composer">
+          <label for="prompt" class="sr-only">Message</label>
+          <textarea id="prompt" rows="1" maxlength="8000" placeholder="Message your AI assistant…" required></textarea>
+          <button id="send-button" class="send-button" type="submit" aria-label="Send message" disabled>
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m5 12 14-7-4 14-3-6-7-1Z"/><path d="m12 13 7-8"/></svg>
+          </button>
+        </form>
+        <div class="composer-hint"><span>Enter to send</span><span>Shift + Enter for a new line</span><span>Rig · provider-neutral AI</span></div>
+      </footer>
+    </main>
+  </div>
+  <script src="/app.js" defer></script>
+</body>
+</html>

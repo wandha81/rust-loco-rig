@@ -1,0 +1,16 @@
+logger:
+  enable: false
+  pretty_backtrace: false
+  level: debug
+  format: compact
+
+workers:
+  mode: ForegroundBlocking
+
+server:
+  port: 5150
+  binding: 127.0.0.1
+  host: http://localhost
+  middlewares:
+    fallback:
+      enable: false
